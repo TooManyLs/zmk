@@ -13,7 +13,10 @@
 #include <zmk/endpoints.h>
 #include <zmk/ptp_usb_probe.h>
 
-#include "ptp_frame.h"
+#include <zmk/split/bluetooth/ptp_central.h>
+
+#include "ptp_contacts.h"
+#include "ptp_stream.h"
 #include "ptp_usb_descriptor.h"
 #include "ptp_usb_report.h"
 
@@ -97,12 +100,13 @@ struct probe_status {
     uint16_t certification_length;
     uint16_t mode_writes;
     uint16_t switch_writes;
-    uint16_t reports_completed;
+    uint32_t reports_completed;
     int last_error;
     uint8_t mode;
     uint8_t switches;
     bool configured;
     bool suspended;
+    bool failed;
     bool capabilities_read;
 };
 
@@ -120,14 +124,23 @@ K_SEM_DEFINE(transfer_done, 0, 1);
 
 #define SPLIT_QUEUE_DEPTH 8
 
-static atomic_t split_active;
-static uint32_t split_generation;
+#if IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
+struct queued_frame {
+    struct ptp_frame frame;
+    uint32_t received;
+    atomic_val_t epoch;
+};
 
-K_MSGQ_DEFINE(ptp_frame_q, sizeof(struct ptp_frame), SPLIT_QUEUE_DEPTH, 4);
+static atomic_t split_epoch;
+static atomic_t accepting;
+K_MSGQ_DEFINE(ptp_frame_q, sizeof(struct queued_frame), SPLIT_QUEUE_DEPTH, 4);
+K_SEM_DEFINE(sink_wake, 0, 1);
 
-static struct ptp_usb_report last_live_report;
-static bool have_live;
-static uint32_t drain_generation;
+/* Only the USB thread owns the host contact table. */
+static struct ptp_contacts host;
+static uint32_t host_rx, deferred, short_touches, cancellations;
+static uint16_t deferred_tags[PTP_FRAME_SLOTS];
+#endif
 
 static struct probe_status status_snapshot(void) {
     k_spinlock_key_t key = k_spin_lock(&lock);
@@ -297,7 +310,7 @@ static const struct hid_ops ops = {
 
 static int send_report(uint32_t generation, const struct ptp_usb_report *report) {
     struct probe_status current = status_snapshot();
-    if (current.generation != generation || !current.configured) {
+    if (current.generation != generation || !current.configured || current.failed) {
         return -ENODEV;
     }
     if (current.suspended) {
@@ -305,18 +318,42 @@ static int send_report(uint32_t generation, const struct ptp_usb_report *report)
     }
 
     /* No other sender uses HID_1. Keep tx_report stable through completion. */
-    tx_report = *report;
     k_sem_reset(&transfer_done);
+    if (status_snapshot().generation != generation) {
+        return -ENODEV;
+    }
+    tx_report = *report;
     uint32_t written = 0;
-    int err = hid_int_ep_write(probe, tx_report.bytes, sizeof(tx_report), &written);
-    if (err) {
-        return err;
+    for (unsigned int attempt = 0;; attempt++) {
+        int err = hid_int_ep_write(probe, tx_report.bytes, sizeof(tx_report), &written);
+        if (!err) {
+            break;
+        }
+        if (written || attempt >= 2 || (err != -EAGAIN && err != -EBUSY && err != -ENOMEM)) {
+            return written ? -EIO : err;
+        }
+        k_msleep(1);
+        current = status_snapshot();
+        if (current.generation != generation || !current.configured) {
+            return -ENODEV;
+        }
+        if (current.suspended) {
+            return -EAGAIN;
+        }
     }
     if (written != sizeof(tx_report)) {
         return -EIO;
     }
-    if (k_sem_take(&transfer_done, K_MSEC(100))) {
-        return -ETIMEDOUT;
+    while (k_sem_take(&transfer_done, K_MSEC(100))) {
+        /* A suspended host cannot poll IN. Keep the one immutable packet
+         * across suspend, then allow one normal completion window on resume. */
+        current = status_snapshot();
+        if (current.generation != generation) {
+            return -ENODEV;
+        }
+        if (!current.suspended) {
+            return -ETIMEDOUT;
+        }
     }
 
     k_spinlock_key_t key = k_spin_lock(&lock);
@@ -333,10 +370,20 @@ static int send_report(uint32_t generation, const struct ptp_usb_report *report)
 static bool enabled(const struct probe_status *epoch) {
     struct probe_status current = status_snapshot();
     return current.generation == epoch->generation && current.gate_revision == epoch->gate_revision &&
-           current.configured && !current.suspended && surface_enabled(&current) &&
+           current.configured && !current.suspended && !current.failed && surface_enabled(&current) &&
            zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_USB;
 }
 
+void zmk_ptp_usb_probe_route_changed(void) {
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    status.gate_revision++;
+    k_spin_unlock(&lock, key);
+#if IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
+    k_sem_give(&sink_wake);
+#endif
+}
+
+#if !IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
 static uint16_t scan_time(int64_t start_ms) { return (uint16_t)((k_uptime_get() - start_ms) * 10); }
 
 static int lift_contacts(uint32_t generation, struct ptp_usb_report *report, int64_t start_ms) {
@@ -400,108 +447,154 @@ static int run_group(const struct probe_status *epoch, uint8_t count, uint8_t fi
     return live ? lift_contacts(epoch->generation, &last_live, start_ms) : 0;
 }
 
-static void flush_frame_queue(void) {
-    struct ptp_frame frame;
-    while (k_msgq_get(&ptp_frame_q, &frame, K_NO_WAIT) == 0) {
-    }
-}
-
-void zmk_ptp_usb_probe_split_begin(void) {
-    flush_frame_queue();
-    split_generation = status_snapshot().generation;
-    atomic_set(&split_active, 1);
-}
-
+#else
+/* Cancellation is independent of the bounded queue. A concurrent send may
+ * finish, but the next operation will release its committed contacts. */
 void zmk_ptp_usb_probe_split_end(void) {
-    atomic_set(&split_active, 0);
-    flush_frame_queue();
+    atomic_inc(&split_epoch);
+    k_msgq_purge(&ptp_frame_q);
+    k_sem_give(&sink_wake);
 }
 
-void zmk_ptp_usb_probe_submit_frame(const struct ptp_frame *frame) {
-    if (k_msgq_put(&ptp_frame_q, frame, K_NO_WAIT)) {
-        struct ptp_frame discarded;
-        if (k_msgq_get(&ptp_frame_q, &discarded, K_NO_WAIT) == 0) {
-            k_msgq_put(&ptp_frame_q, frame, K_NO_WAIT);
-        }
+int zmk_ptp_usb_probe_submit_frame(const struct ptp_frame *frame) {
+    if (!atomic_get(&accepting)) {
+        return 0;
     }
+    struct queued_frame item = {
+        .frame = *frame, .received = k_uptime_get_32(), .epoch = atomic_get(&split_epoch),
+    };
+    int err = k_msgq_put(&ptp_frame_q, &item, K_NO_WAIT);
+    k_sem_give(&sink_wake);
+    return err;
 }
 
-static bool split_suppresses_synthetic(const struct probe_status *current) {
-    return atomic_get(&split_active) ||
-           (split_generation != 0 && current->generation == split_generation);
-}
-
-static int send_split_frame(const struct probe_status *epoch, const struct ptp_frame *frame) {
-    if (frame->state != PTP_FRAME_STATE_LIVE || frame->active == 0) {
-        if (!have_live) {
-            return 0;
-        }
-        have_live = false;
-        return lift_contacts(epoch->generation, &last_live_report, 0);
+static int send_split_frame(uint32_t generation, const struct ptp_frame *frame, uint32_t rx) {
+    struct ptp_batch batch;
+    ptp_contacts_plan(&host, frame, &batch);
+    struct ptp_usb_report report;
+    int err = ptp_usb_report_pack(&report, &batch);
+    if (err) {
+        return err;
     }
-
-    struct ptp_usb_report current;
-    ptp_usb_report_begin(&current, scan_time(0));
-    for (uint8_t i = 0; i < PTP_FRAME_SLOTS; i++) {
-        if (!(frame->active & BIT(i))) {
-            continue;
-        }
-        uint8_t flags = PTP_TIP;
-        if (frame->confidence & BIT(i)) {
-            flags |= PTP_CONFIDENCE;
-        }
-        int err = ptp_usb_report_add(&current, i + 1, MIN(frame->slot[i].x, (uint16_t)X_MAX),
-                                     MIN(frame->slot[i].y, (uint16_t)Y_MAX), flags);
+    if (batch.count) {
+        err = send_report(generation, &report);
         if (err) {
             return err;
         }
     }
-
-    int err = send_report(epoch->generation, &current);
-    if (!err) {
-        last_live_report = current;
-        have_live = true;
+    for (int i = 0; i < PTP_FRAME_SLOTS; i++) {
+        if (deferred_tags[i] && deferred_tags[i] != frame->slot[i].tag) {
+            short_touches++;
+        }
+        deferred_tags[i] = batch.next.deferred & BIT(i) ? frame->slot[i].tag : 0;
+        if (deferred_tags[i]) {
+            deferred++;
+        }
     }
-    return err;
+    host = batch.next;
+    host_rx = rx;
+    return 0;
 }
 
-static void drain_split_frames(struct probe_status *epoch) {
-    if (epoch->generation != drain_generation) {
-        drain_generation = epoch->generation;
-        have_live = false;
-        flush_frame_queue();
-    }
-    if (!enabled(epoch)) {
-        flush_frame_queue();
-        k_msleep(50);
+static void split_error(uint32_t generation, int err) {
+    if (status_snapshot().generation != generation) {
         return;
     }
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    if (status.generation == generation) {
+        status.last_error = err;
+        /* An ambiguous completion must not release the transfer buffer
+         * for reuse by a later write. Wait for a USB reset. */
+        if (!(err == -EAGAIN && status.suspended)) {
+            status.failed = true;
+        }
+    }
+    k_spin_unlock(&lock, key);
+    LOG_WRN("Split frame send failed: %d", err);
+    atomic_clear(&accepting);
+    zmk_split_bt_ptp_central_resync();
+    k_msleep(5);
+}
 
-    struct ptp_frame frame;
-    if (k_msgq_get(&ptp_frame_q, &frame, K_MSEC(10))) {
+static void drain_split_frames(const struct probe_status *current) {
+    static uint32_t generation, revision;
+    static atomic_val_t epoch;
+    static bool cancel;
+    if (generation != current->generation) {
+        generation = current->generation;
+        host = (struct ptp_contacts){0};
+        memset(deferred_tags, 0, sizeof(deferred_tags));
+        atomic_clear(&accepting);
+        cancel = false;
+    }
+    bool ready = current->capabilities_read && enabled(current);
+    if (!ready || revision != current->gate_revision) {
+        revision = current->gate_revision;
+        atomic_clear(&accepting);
+        cancel = true;
+    }
+    atomic_val_t observed = atomic_get(&split_epoch);
+    if (epoch != observed) {
+        epoch = observed;
+        cancel = true;
+    }
+    if (cancel && current->configured && !current->suspended && !current->failed) {
+        if (host.active || host.deferred) {
+            uint32_t now = k_uptime_get_32();
+            struct ptp_frame release = {.state = PTP_FRAME_STATE_CLEAR,
+                                        .capture = host.capture + MAX(1U, (now - host_rx) * 10U)};
+            LOG_INF("[PTP] cancelling after %u ms", now - host_rx);
+            int err = send_split_frame(generation, &release, now);
+            if (err) {
+                split_error(generation, err);
+                return;
+            }
+            cancellations++;
+            LOG_INF("[PTP] cancellation complete at %u ms", k_uptime_get_32());
+        }
+        cancel = false;
+    }
+    if (!ready || cancel) {
+        k_sem_take(&sink_wake, K_MSEC(25));
         return;
     }
-
-    for (;;) {
-        int err = send_split_frame(epoch, &frame);
-        if (err == -ENODEV) {
-            flush_frame_queue();
-            return;
-        }
-        if (err && err != -EAGAIN) {
-            LOG_WRN("Split frame send failed: %d", err);
-        }
-        if (k_msgq_get(&ptp_frame_q, &frame, K_NO_WAIT)) {
-            break;
-        }
+    if (!atomic_get(&accepting)) {
+        atomic_set(&accepting, 1);
+        zmk_split_bt_ptp_central_resync();
+        return;
+    }
+    struct queued_frame item;
+    if (k_msgq_get(&ptp_frame_q, &item, K_NO_WAIT)) {
+        k_sem_take(&sink_wake, K_MSEC(25));
+        return;
+    }
+    if (item.epoch != epoch && item.epoch == atomic_get(&split_epoch)) {
+        /* A restart raced this dequeue. Never silently consume its first edge. */
+        zmk_split_bt_ptp_central_resync();
+        return;
+    }
+    if (item.epoch != epoch || epoch != atomic_get(&split_epoch) || !enabled(current)) {
+        return;
+    }
+    if (k_uptime_get_32() - item.received > PTP_QUEUE_LIMIT_MS) {
+        LOG_WRN("[PTP] stale USB queue, resynchronizing");
+        zmk_split_bt_ptp_central_resync();
+        return;
+    }
+    int err = send_split_frame(generation, &item.frame, item.received);
+    if (err) {
+        split_error(generation, err);
     }
 }
+#endif
 
 static void run_probe(void *unused1, void *unused2, void *unused3) {
     ARG_UNUSED(unused1);
     ARG_UNUSED(unused2);
     ARG_UNUSED(unused3);
+#if !IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
     uint32_t completed_generation = UINT32_MAX;
+#endif
     int64_t next_status_log = 0;
 
     for (;;) {
@@ -512,16 +605,14 @@ static void run_probe(void *unused1, void *unused2, void *unused3) {
             LOG_INF("Clickpad probe: requests cap/cert %u/%u, mode/switch writes %u/%u, reports %u, error %d",
                     current.capability_length, current.certification_length, current.mode_writes,
                     current.switch_writes, current.reports_completed, current.last_error);
+#if IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
+            LOG_INF("[PTP] cancel %u deferred %u short %u", cancellations, deferred, short_touches);
+#endif
             next_status_log = k_uptime_get() + 5000;
         }
-        if (split_suppresses_synthetic(&current)) {
-            if (current.capabilities_read) {
-                drain_split_frames(&current);
-            } else {
-                k_msleep(50);
-            }
-            continue;
-        }
+#if IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
+        drain_split_frames(&current);
+#else
         if (current.generation == completed_generation || !current.capabilities_read ||
             !enabled(&current)) {
             k_msleep(50);
@@ -550,10 +641,11 @@ static void run_probe(void *unused1, void *unused2, void *unused3) {
             next_id += count;
             k_msleep(350);
         }
+#endif
     }
 }
 
-K_THREAD_DEFINE(ptp_usb_probe, 1024, run_probe, NULL, NULL, NULL, K_PRIO_PREEMPT(7), 0, 0);
+K_THREAD_DEFINE(ptp_usb_probe, 2048, run_probe, NULL, NULL, NULL, K_PRIO_PREEMPT(7), 0, 0);
 
 int zmk_ptp_usb_probe_init(void) {
     probe = device_get_binding("HID_1");

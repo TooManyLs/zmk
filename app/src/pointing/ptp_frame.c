@@ -51,7 +51,11 @@ static int frame_valid(const struct ptp_frame *frame)
             return -EINVAL;
         }
         for (int i = 0; i < PTP_FRAME_SLOTS; i++) {
-            if ((frame->active & (1U << i)) && frame->slot[i].tag == 0) {
+            if (frame->active & (1U << i)) {
+                if (!frame->slot[i].tag) {
+                    return -EINVAL;
+                }
+            } else if (frame->slot[i].tag || frame->slot[i].x || frame->slot[i].y) {
                 return -EINVAL;
             }
         }

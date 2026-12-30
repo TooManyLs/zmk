@@ -605,7 +605,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
                 slot->discover_params.type = BT_GATT_DISCOVER_STD_CHAR_DESC;
             }
 #endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
-#if DT_HAS_COMPAT_STATUS_OKAY(zmk_input_ptp)
+#if IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
         } else if (bt_uuid_cmp(chrc_uuid,
                                BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_SNAPSHOT_UUID)) == 0) {
             LOG_DBG("Found PTP snapshot characteristic");
@@ -618,7 +618,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             zmk_split_bt_ptp_central_command_found(conn, bt_gatt_attr_value_handle(attr));
             slot->discover_params.start_handle = attr->handle + 1;
             slot->discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
-#endif // DT_HAS_COMPAT_STATUS_OKAY(zmk_input_ptp)
+#endif // IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
         } else if (bt_uuid_cmp(chrc_uuid,
                                BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_RUN_BEHAVIOR_UUID)) == 0) {
             LOG_DBG("Found run behavior handle");
@@ -988,7 +988,7 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     release_peripheral_input_subs(conn);
 #endif
 
-#if DT_HAS_COMPAT_STATUS_OKAY(zmk_input_ptp)
+#if IS_ENABLED(CONFIG_ZMK_PTP_CENTRAL)
     zmk_split_bt_ptp_central_disconnected(conn);
 #endif
 

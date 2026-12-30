@@ -182,6 +182,7 @@ ssize_t bt_gatt_attr_read_input_split_cpf(struct bt_conn *conn, const struct bt_
 
 #if DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
 static zmk_split_bt_ptp_start_fn ptp_start_handler;
+static const struct bt_gatt_attr *ptp_snapshot_attr;
 static zmk_split_bt_ptp_stop_fn ptp_stop_handler;
 
 static void split_svc_ptp_snapshot_ccc(const struct bt_gatt_attr *attr, uint16_t value) {
@@ -201,7 +202,11 @@ static ssize_t split_svc_ptp_command(struct bt_conn *conn, const struct bt_gatt_
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
 
-    if (ptp_start_handler(buf, len)) {
+    if (!ptp_snapshot_attr || bt_gatt_get_mtu(conn) < ZMK_SPLIT_BT_PTP_FRAME_LEN + 3 ||
+        !bt_gatt_is_subscribed(conn, ptp_snapshot_attr, BT_GATT_CCC_NOTIFY)) {
+        return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
+    }
+    if (ptp_start_handler(conn, ptp_snapshot_attr, buf, len)) {
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_PDU);
     }
 
@@ -416,68 +421,11 @@ static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, i
 #endif /* IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT) */
 
 #if DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
-struct ptp_snapshot_item {
-    uint8_t data[ZMK_SPLIT_BT_PTP_FRAME_LEN];
-};
-
-K_MSGQ_DEFINE(ptp_msgq, sizeof(struct ptp_snapshot_item), ZMK_SPLIT_BT_PTP_QUEUE_DEPTH, 4);
-
-static int16_t ptp_snapshot_attr = -1;
-static uint32_t ptp_send_dropped;
-static uint32_t ptp_send_evicted;
-
-static void send_ptp_snapshot_callback(struct k_work *work) {
-    struct ptp_snapshot_item item;
-
-    ARG_UNUSED(work);
-
-    while (k_msgq_get(&ptp_msgq, &item, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, &split_svc.attrs[ptp_snapshot_attr], item.data,
-                                 sizeof(item.data));
-        if (err) {
-            LOG_DBG("Error notifying PTP snapshot %d", err);
-        }
-    }
-}
-
-static K_WORK_DEFINE(service_ptp_notify_work, send_ptp_snapshot_callback);
-
 void zmk_split_bt_ptp_set_handlers(zmk_split_bt_ptp_start_fn start, zmk_split_bt_ptp_stop_fn stop) {
     ptp_start_handler = start;
     ptp_stop_handler = stop;
 }
 
-int zmk_split_bt_ptp_send(const uint8_t *frame, bool evict_on_full) {
-    struct ptp_snapshot_item item;
-
-    if (ptp_snapshot_attr < 0) {
-        return -ENODEV;
-    }
-
-    memcpy(item.data, frame, sizeof(item.data));
-
-    int err = k_msgq_put(&ptp_msgq, &item, K_NO_WAIT);
-    if (err && evict_on_full) {
-        struct ptp_snapshot_item discarded;
-        if (k_msgq_get(&ptp_msgq, &discarded, K_NO_WAIT) == 0) {
-            ptp_send_evicted++;
-            err = k_msgq_put(&ptp_msgq, &item, K_NO_WAIT);
-        }
-    }
-    if (err) {
-        ptp_send_dropped++;
-        return err;
-    }
-
-    return k_work_submit_to_queue(&service_work_q, &service_ptp_notify_work);
-}
-
-void zmk_split_bt_ptp_flush(void) {
-    struct ptp_snapshot_item item;
-
-    while (k_msgq_get(&ptp_msgq, &item, K_NO_WAIT) == 0) {
-    }
-}
 #endif // DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
 
 static int service_init(void) {
@@ -490,7 +438,7 @@ static int service_init(void) {
     for (uint16_t i = 0; i < split_svc.attr_count; i++) {
         if (bt_uuid_cmp(split_svc.attrs[i].uuid,
                         BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_SNAPSHOT_UUID)) == 0) {
-            ptp_snapshot_attr = i;
+            ptp_snapshot_attr = &split_svc.attrs[i];
             break;
         }
     }

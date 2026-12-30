@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <string.h>
 
+#include "ptp_contacts.h"
 #include "ptp_usb_report.h"
 
 static void put_le16(uint16_t value, uint8_t *bytes) {
@@ -46,4 +47,21 @@ void ptp_usb_report_lift(struct ptp_usb_report *report, uint16_t scan) {
         report->bytes[1 + i * PTP_FINGER_BYTES] &= ~PTP_TIP;
     }
     put_le16(scan, &report->bytes[PTP_SCAN_OFFSET]);
+}
+
+int ptp_usb_report_pack(struct ptp_usb_report *report, const struct ptp_batch *batch) {
+    if (batch->count > PTP_CONTACTS) {
+        return -ENOSPC;
+    }
+    ptp_usb_report_begin(report, batch->next.scan);
+    for (int i = 0; i < batch->count; i++) {
+        const struct ptp_contact *c = &batch->records[i];
+        uint8_t flags = (batch->tips & (1U << i) ? PTP_TIP : 0) |
+                        (c->confident ? PTP_CONFIDENCE : 0);
+        int err = ptp_usb_report_add(report, c->id, c->x, c->y, flags);
+        if (err) {
+            return err;
+        }
+    }
+    return 0;
 }

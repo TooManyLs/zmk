@@ -14,6 +14,9 @@
 #include <zmk/hid.h>
 #include <dt-bindings/zmk/hid_usage_pages.h>
 #include <zmk/usb_hid.h>
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+#include <zmk/ptp_usb_probe.h>
+#endif
 #include <zmk/hog.h>
 #include <zmk/endpoints.h>
 #include <zmk/event_manager.h>
@@ -486,6 +489,11 @@ static void update_current_endpoint(void) {
         // Cancel all current keypresses so keys don't stay held on the old endpoint.
         zmk_endpoint_clear_reports();
 
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+        if (current_instance.transport == ZMK_TRANSPORT_USB) {
+            zmk_ptp_usb_probe_route_changed();
+        }
+#endif
         current_instance = new_instance;
 
         char endpoint_str[ZMK_ENDPOINT_STR_LEN];

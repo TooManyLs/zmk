@@ -25,12 +25,12 @@ config INPUT_THREAD_STACK_SIZE
 if !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL
 
 config ZMK_PTP_USB_PROBE
-    bool "Synthetic USB Precision Touchpad probe"
+    bool "USB Precision Touchpad probe"
     depends on ZMK_USB && !ZMK_USB_BOOT && DT_HAS_ZMK_PTP_USB_PROBE_ENABLED
     help
       Expose a second USB HID interface for the Windows PTP bench test.
-      A synthetic contact sequence runs once per enumeration after a host
-      reads capabilities. Leave disabled for ordinary firmware.
+      With the split central enabled only real split input is forwarded.
+      Disable the central explicitly for standalone synthetic testing.
 
 config ZMK_PTP_CENTRAL
     bool "Precision Touchpad split central bridge"

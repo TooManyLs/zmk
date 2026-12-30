@@ -13,9 +13,10 @@
 #define ZMK_SPLIT_BT_PTP_QUEUE_DEPTH 8
 #define ZMK_SPLIT_BT_PTP_COMMAND_LEN 6
 
-typedef int (*zmk_split_bt_ptp_start_fn)(const uint8_t *cmd, uint16_t len);
+struct bt_conn;
+struct bt_gatt_attr;
+typedef int (*zmk_split_bt_ptp_start_fn)(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                                         const uint8_t *cmd, uint16_t len);
 typedef void (*zmk_split_bt_ptp_stop_fn)(void);
 
 void zmk_split_bt_ptp_set_handlers(zmk_split_bt_ptp_start_fn start, zmk_split_bt_ptp_stop_fn stop);
-int zmk_split_bt_ptp_send(const uint8_t *frame, bool evict_on_full);
-void zmk_split_bt_ptp_flush(void);

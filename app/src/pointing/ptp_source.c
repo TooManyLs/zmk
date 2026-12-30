@@ -8,7 +8,9 @@
 #include <zephyr/sys/util.h>
 #include <zmk/split/bluetooth/ptp.h>
 
-#include "ptp_frame.h"
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include "ptp_stream.h"
 
 #if IS_ENABLED(CONFIG_ZMK_PTP_SOURCE_DRIVER)
 #include <drivers/iqs5xx.h>
@@ -39,33 +41,154 @@ DT_FOREACH_STATUS_OKAY(zmk_ptp_source, PTP_SOURCE_PROPS)
 static struct k_spinlock ptp_lock;
 static uint32_t ptp_token;
 static uint16_t ptp_seq;
-static uint32_t ptp_send_failed;
+static struct bt_conn *peer;
+static const struct bt_gatt_attr *snapshot_attr;
+static uint32_t faults, completed, high_water;
+static uint32_t started_at;
+static bool faulted, first_scan;
+static struct ptp_frame pending[ZMK_SPLIT_BT_PTP_QUEUE_DEPTH];
+static uint32_t queued_at[ARRAY_SIZE(pending)];
+static uint8_t head, count;
+/* Leave at least one of the split link's TX buffers for keyboard traffic. */
+#define MAX_PENDING_NOTIFICATIONS (CONFIG_BT_CONN_TX_MAX > 2 ? 2 : 1)
+static uint32_t tx_epoch;
+static uint8_t in_flight;
+K_SEM_DEFINE(tx_wake, 0, 1);
+
+static void latch_fault(void) {
+    if (!faulted) {
+        faults++;
+        faulted = true;
+        count = 0;
+        LOG_WRN("[PTP] TX fault %u, completed %u high water %u", faults, completed, high_water);
+    }
+}
 
 static void ptp_submit(const struct ptp_frame *frame) {
     k_spinlock_key_t key = k_spin_lock(&ptp_lock);
-    uint32_t token = ptp_token;
-    uint16_t seq = ptp_seq;
-    if (token != 0) {
-        ptp_seq = seq + 1;
+    if (!ptp_token || faulted) {
+        goto done;
+    }
+#if IS_ENABLED(CONFIG_ZMK_PTP_SOURCE_DRIVER)
+    /* Reject an acquisition already underway when START replaced its token. */
+    if (first_scan && (int32_t)(frame->capture - started_at) < 0) {
+        goto done;
+    }
+#endif
+    first_scan = false;
+    for (int i = 0; i < PTP_FRAME_SLOTS; i++) {
+        if (frame->slot[i].x > ptp_x_max || frame->slot[i].y > ptp_y_max) {
+            latch_fault();
+            k_sem_give(&tx_wake);
+            goto done;
+        }
+    }
+    if (count == ARRAY_SIZE(pending)) {
+        latch_fault();
+    } else {
+        unsigned int tail = (head + count) % ARRAY_SIZE(pending);
+        pending[tail] = *frame;
+        queued_at[tail] = k_uptime_get_32();
+        count++;
+        high_water = MAX(high_water, count);
+    }
+    k_sem_give(&tx_wake);
+done:
+    k_spin_unlock(&ptp_lock, key);
+}
+
+static void tx_complete(struct bt_conn *conn, void *user_data) {
+    k_spinlock_key_t key = k_spin_lock(&ptp_lock);
+    if (peer == conn && tx_epoch == POINTER_TO_UINT(user_data) && in_flight) {
+        in_flight--;
+        completed++;
+        if (count) {
+            k_sem_give(&tx_wake);
+        }
     }
     k_spin_unlock(&ptp_lock, key);
+}
 
-    if (token == 0) {
-        return;
-    }
+/* Bounded outstanding notifications. The keyboard's service queue never waits
+ * behind touch traffic. A terminal fault bypasses the snapshot ring. */
+static void tx_worker(void *p1, void *p2, void *p3) {
+    for (;;) {
+        k_spinlock_key_t key = k_spin_lock(&ptp_lock);
+        if (!peer || (!count && !faulted)) {
+            k_spin_unlock(&ptp_lock, key);
+            k_sem_take(&tx_wake, K_FOREVER);
+            continue;
+        }
+        uint32_t queued = queued_at[head];
+        if (!faulted && k_uptime_get_32() - queued > PTP_QUEUE_LIMIT_MS) {
+            latch_fault();
+        }
+        if (!faulted && in_flight >= MAX_PENDING_NOTIFICATIONS) {
+            uint32_t age = k_uptime_get_32() - queued;
+            k_spin_unlock(&ptp_lock, key);
+            if (age <= PTP_QUEUE_LIMIT_MS) {
+                k_sem_take(&tx_wake, K_MSEC(PTP_QUEUE_LIMIT_MS + 1 - age));
+            }
+            continue;
+        }
+        bool urgent = faulted;
+        struct ptp_frame frame;
+        if (urgent) {
+            frame = (struct ptp_frame){.version = PTP_FRAME_VERSION, .profile = ptp_profile_id,
+                                       .state = PTP_FRAME_STATE_FAULT};
+        } else {
+            frame = pending[head];
+            head = (head + 1) % ARRAY_SIZE(pending);
+            count--;
+        }
+        uint32_t epoch = tx_epoch;
+        if (!urgent) {
+            in_flight++;
+        }
+        frame.token = ptp_token;
+        frame.seq = ptp_seq++;
+        struct bt_conn *conn = bt_conn_ref(peer);
+        const struct bt_gatt_attr *attr = snapshot_attr;
+        k_spin_unlock(&ptp_lock, key);
 
-    struct ptp_frame out = *frame;
-    out.token = token;
-    out.seq = seq;
-
-    uint8_t wire[PTP_FRAME_BYTES];
-    if (ptp_frame_encode(&out, wire) != 0) {
-        return;
-    }
-    if (zmk_split_bt_ptp_send(wire, out.state != PTP_FRAME_STATE_LIVE) != 0) {
-        ptp_send_failed++;
+        uint8_t wire[PTP_FRAME_BYTES];
+        int err = ptp_frame_encode(&frame, wire);
+        if (!err && bt_conn_get_security(conn) >= BT_SECURITY_L2 &&
+            bt_gatt_is_subscribed(conn, attr, BT_GATT_CCC_NOTIFY)) {
+            struct bt_gatt_notify_params params = {
+                .attr = attr, .data = wire, .len = sizeof(wire),
+                .func = urgent ? NULL : tx_complete, .user_data = UINT_TO_POINTER(epoch),
+            };
+            do {
+                err = bt_gatt_notify_cb(conn, &params);
+                if (err != -ENOMEM && err != -EAGAIN) {
+                    break;
+                }
+                k_msleep(1);
+                key = k_spin_lock(&ptp_lock);
+                bool retired = tx_epoch != epoch || faulted;
+                k_spin_unlock(&ptp_lock, key);
+                if (retired) {
+                    break;
+                }
+            } while (k_uptime_get_32() - queued < PTP_QUEUE_LIMIT_MS);
+        } else if (!err) {
+            err = -ENOTCONN;
+        }
+        bt_conn_unref(conn);
+        key = k_spin_lock(&ptp_lock);
+        if (epoch == tx_epoch && err && !urgent) {
+            in_flight--;
+            latch_fault();
+        }
+        k_spin_unlock(&ptp_lock, key);
+        if (urgent) {
+            k_sem_take(&tx_wake, K_MSEC(100));
+        }
     }
 }
+
+K_THREAD_DEFINE(ptp_tx, 2048, tx_worker, NULL, NULL, NULL, K_PRIO_PREEMPT(7), 0, 0);
 
 #if IS_ENABLED(CONFIG_ZMK_PTP_SOURCE_DRIVER)
 static bool ptp_callback_registered;
@@ -240,7 +363,10 @@ static void ptp_synth_timer_fn(struct k_timer *timer) {
 }
 #endif
 
-static int ptp_source_start(const uint8_t *cmd, uint16_t len) {
+static void stop_peer(struct bt_conn *conn);
+
+static int ptp_source_start(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                            const uint8_t *cmd, uint16_t len) {
     if (len != ZMK_SPLIT_BT_PTP_COMMAND_LEN || cmd[0] != PTP_SOURCE_CMD_VERSION ||
         cmd[1] != ptp_profile_id) {
         return -EINVAL;
@@ -263,11 +389,25 @@ static int ptp_source_start(const uint8_t *cmd, uint16_t len) {
 #endif
 
     k_spinlock_key_t key = k_spin_lock(&ptp_lock);
+    if (peer && peer != conn) {
+        k_spin_unlock(&ptp_lock, key);
+        return -EBUSY;
+    }
+    if (!peer) {
+        peer = bt_conn_ref(conn);
+    }
+    snapshot_attr = attr;
+    tx_epoch++;
+    in_flight = 0;
+    head = count = 0;
+    faulted = false;
+    first_scan = true;
+    started_at = k_ticks_to_us_floor64(k_uptime_ticks()) / 100;
     ptp_token = token;
     ptp_seq = 0;
     k_spin_unlock(&ptp_lock, key);
 
-    zmk_split_bt_ptp_flush();
+    k_sem_give(&tx_wake);
 
 #if IS_ENABLED(CONFIG_ZMK_PTP_SOURCE_SYNTHETIC)
     k_timer_stop(&ptp_synth_timer);
@@ -284,15 +424,27 @@ static int ptp_source_start(const uint8_t *cmd, uint16_t len) {
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_PTP_SOURCE_DRIVER)
-    iqs5xx_request_snapshot(ptp_device);
+    err = iqs5xx_request_snapshot(ptp_device);
+    if (err) {
+        stop_peer(conn);
+        return err;
+    }
 #endif
 
     LOG_INF("PTP session started, token %u", token);
     return 0;
 }
 
-static void ptp_source_stop(void) {
+static void stop_peer(struct bt_conn *conn) {
     k_spinlock_key_t key = k_spin_lock(&ptp_lock);
+    if (!peer || (conn && conn != peer)) {
+        k_spin_unlock(&ptp_lock, key);
+        return;
+    }
+    struct bt_conn *old = peer;
+    peer = NULL;
+    tx_epoch++;
+    count = 0;
     ptp_token = 0;
     k_spin_unlock(&ptp_lock, key);
 
@@ -300,10 +452,24 @@ static void ptp_source_stop(void) {
     k_timer_stop(&ptp_synth_timer);
 #endif
 
-    zmk_split_bt_ptp_flush();
-
-    LOG_INF("PTP session stopped, %u sends failed", ptp_send_failed);
+    bt_conn_unref(old);
+    LOG_INF("PTP stopped, completed %u high water %u faults %u", completed, high_water, faults);
 }
+
+static void ptp_source_stop(void) { stop_peer(NULL); }
+
+static void peer_disconnected(struct bt_conn *conn, uint8_t reason) { stop_peer(conn); }
+
+static void peer_security(struct bt_conn *conn, bt_security_t level, enum bt_security_err err) {
+    if (err || level < BT_SECURITY_L2) {
+        stop_peer(conn);
+    }
+}
+
+BT_CONN_CB_DEFINE(ptp_peer_callbacks) = {
+    .disconnected = peer_disconnected,
+    .security_changed = peer_security,
+};
 
 static int ptp_source_init(void) {
     zmk_split_bt_ptp_set_handlers(ptp_source_start, ptp_source_stop);

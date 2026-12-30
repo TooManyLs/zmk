@@ -30,3 +30,6 @@ void ptp_usb_report_begin(struct ptp_usb_report *report, uint16_t scan);
 int ptp_usb_report_add(struct ptp_usb_report *report, uint8_t id, uint16_t x, uint16_t y,
                        uint8_t flags);
 void ptp_usb_report_lift(struct ptp_usb_report *report, uint16_t scan);
+
+struct ptp_batch;
+int ptp_usb_report_pack(struct ptp_usb_report *report, const struct ptp_batch *batch);
