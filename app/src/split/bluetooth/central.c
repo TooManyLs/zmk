@@ -16,6 +16,7 @@
 #include <zephyr/sys/byteorder.h>
 
 #include <zephyr/logging/log.h>
+#include <zephyr/devicetree.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -25,6 +26,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/sensors.h>
 #include <zmk/split/transport/central.h>
 #include <zmk/split/bluetooth/uuid.h>
+#include <zmk/split/bluetooth/ptp_central.h>
 #include <zmk/split/bluetooth/service.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/position_state_changed.h>
@@ -603,6 +605,20 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
                 slot->discover_params.type = BT_GATT_DISCOVER_STD_CHAR_DESC;
             }
 #endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+#if DT_HAS_COMPAT_STATUS_OKAY(zmk_input_ptp)
+        } else if (bt_uuid_cmp(chrc_uuid,
+                               BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_SNAPSHOT_UUID)) == 0) {
+            LOG_DBG("Found PTP snapshot characteristic");
+            zmk_split_bt_ptp_central_snapshot_found(conn, bt_gatt_attr_value_handle(attr));
+            slot->discover_params.start_handle = attr->handle + 2;
+            slot->discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+        } else if (bt_uuid_cmp(chrc_uuid,
+                               BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_COMMAND_UUID)) == 0) {
+            LOG_DBG("Found PTP command characteristic");
+            zmk_split_bt_ptp_central_command_found(conn, bt_gatt_attr_value_handle(attr));
+            slot->discover_params.start_handle = attr->handle + 1;
+            slot->discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+#endif // DT_HAS_COMPAT_STATUS_OKAY(zmk_input_ptp)
         } else if (bt_uuid_cmp(chrc_uuid,
                                BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_RUN_BEHAVIOR_UUID)) == 0) {
             LOG_DBG("Found run behavior handle");
@@ -970,6 +986,10 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
     release_peripheral_input_subs(conn);
+#endif
+
+#if DT_HAS_COMPAT_STATUS_OKAY(zmk_input_ptp)
+    zmk_split_bt_ptp_central_disconnected(conn);
 #endif
 
     err = release_peripheral_slot_for_conn(conn);

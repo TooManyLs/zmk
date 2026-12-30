@@ -32,6 +32,14 @@ config ZMK_PTP_USB_PROBE
       A synthetic contact sequence runs once per enumeration after a host
       reads capabilities. Leave disabled for ordinary firmware.
 
+config ZMK_PTP_CENTRAL
+    bool "Precision Touchpad split central bridge"
+    default y
+    depends on ZMK_SPLIT_BLE && DT_HAS_ZMK_INPUT_PTP_ENABLED
+    help
+      Run the MTU, subscribe and START session for the peripheral PTP
+      snapshot characteristic and expose decoded frames locally.
+
 config ZMK_POINTING_SMOOTH_SCROLLING
     bool "Smooth Scrolling"
     help

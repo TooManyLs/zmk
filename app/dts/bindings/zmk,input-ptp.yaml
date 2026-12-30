@@ -1,0 +1,16 @@
+description: Dongle-side sink for split Precision Touchpad frames
+compatible: "zmk,input-ptp"
+
+properties:
+  profile-id:
+    type: int
+    required: true
+    description: Mounted board profile identifier the sink accepts.
+  x-max:
+    type: int
+    required: true
+    description: Inclusive logical X maximum of the source surface.
+  y-max:
+    type: int
+    required: true
+    description: Inclusive logical Y maximum of the source surface.
