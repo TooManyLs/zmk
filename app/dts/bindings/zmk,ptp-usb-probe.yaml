@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+
+description: Mounted touchpad geometry for the synthetic USB PTP probe
+compatible: "zmk,ptp-usb-probe"
+
+properties:
+  x-max:
+    type: int
+    required: true
+    description: Inclusive logical X maximum.
+  y-max:
+    type: int
+    required: true
+    description: Inclusive logical Y maximum.
+  width:
+    type: int
+    required: true
+    description: Post-orientation surface width in tenths of a millimetre.
+  height:
+    type: int
+    required: true
+    description: Post-orientation surface height in tenths of a millimetre.

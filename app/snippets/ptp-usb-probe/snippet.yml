@@ -1,0 +1,3 @@
+name: ptp-usb-probe
+append:
+  EXTRA_CONF_FILE: ptp-usb-probe.conf

@@ -11,6 +11,10 @@
 #include <zephyr/usb/class/usb_hid.h>
 
 #include <zmk/usb.h>
+
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+#include <zmk/ptp_usb_probe.h>
+#endif
 #include <zmk/hid.h>
 #include <zmk/keymap.h>
 
@@ -248,9 +252,13 @@ static int zmk_usb_hid_init(void) {
     usb_hid_set_proto_code(hid_dev, HID_BOOT_IFACE_CODE_KEYBOARD);
 #endif /* IS_ENABLED(CONFIG_ZMK_USB_BOOT) */
 
-    usb_hid_init(hid_dev);
-
-    return 0;
+    int err = usb_hid_init(hid_dev);
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+    if (!err) {
+        err = zmk_ptp_usb_probe_init();
+    }
+#endif
+    return err;
 }
 
 SYS_INIT(zmk_usb_hid_init, APPLICATION, CONFIG_ZMK_USB_HID_INIT_PRIORITY);

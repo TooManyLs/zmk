@@ -17,6 +17,10 @@
 
 #include <zmk/usb_hid.h>
 
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+#include <zmk/ptp_usb_probe.h>
+#endif
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 static enum usb_dc_status_code usb_status = USB_DC_UNKNOWN;
@@ -72,6 +76,9 @@ void usb_status_cb(enum usb_dc_status_code status, const uint8_t *params) {
     } else {
         is_configured = false;
     }
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+    zmk_ptp_usb_probe_bus_status(status);
+#endif
     k_work_submit(&usb_status_notifier_work);
 };
 
