@@ -7,11 +7,13 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/usb/class/usb_hid.h>
 
 #include <zmk/endpoints.h>
 #include <zmk/ptp_usb_probe.h>
 
+#include "ptp_frame.h"
 #include "ptp_usb_descriptor.h"
 #include "ptp_usb_report.h"
 
@@ -115,6 +117,17 @@ static struct ptp_usb_report control_input;
 static uint8_t control_feature[2];
 
 K_SEM_DEFINE(transfer_done, 0, 1);
+
+#define SPLIT_QUEUE_DEPTH 8
+
+static atomic_t split_active;
+static uint32_t split_generation;
+
+K_MSGQ_DEFINE(ptp_frame_q, sizeof(struct ptp_frame), SPLIT_QUEUE_DEPTH, 4);
+
+static struct ptp_usb_report last_live_report;
+static bool have_live;
+static uint32_t drain_generation;
 
 static struct probe_status status_snapshot(void) {
     k_spinlock_key_t key = k_spin_lock(&lock);
@@ -387,6 +400,103 @@ static int run_group(const struct probe_status *epoch, uint8_t count, uint8_t fi
     return live ? lift_contacts(epoch->generation, &last_live, start_ms) : 0;
 }
 
+static void flush_frame_queue(void) {
+    struct ptp_frame frame;
+    while (k_msgq_get(&ptp_frame_q, &frame, K_NO_WAIT) == 0) {
+    }
+}
+
+void zmk_ptp_usb_probe_split_begin(void) {
+    flush_frame_queue();
+    split_generation = status_snapshot().generation;
+    atomic_set(&split_active, 1);
+}
+
+void zmk_ptp_usb_probe_split_end(void) {
+    atomic_set(&split_active, 0);
+    flush_frame_queue();
+}
+
+void zmk_ptp_usb_probe_submit_frame(const struct ptp_frame *frame) {
+    if (k_msgq_put(&ptp_frame_q, frame, K_NO_WAIT)) {
+        struct ptp_frame discarded;
+        if (k_msgq_get(&ptp_frame_q, &discarded, K_NO_WAIT) == 0) {
+            k_msgq_put(&ptp_frame_q, frame, K_NO_WAIT);
+        }
+    }
+}
+
+static bool split_suppresses_synthetic(const struct probe_status *current) {
+    return atomic_get(&split_active) ||
+           (split_generation != 0 && current->generation == split_generation);
+}
+
+static int send_split_frame(const struct probe_status *epoch, const struct ptp_frame *frame) {
+    if (frame->state != PTP_FRAME_STATE_LIVE || frame->active == 0) {
+        if (!have_live) {
+            return 0;
+        }
+        have_live = false;
+        return lift_contacts(epoch->generation, &last_live_report, 0);
+    }
+
+    struct ptp_usb_report current;
+    ptp_usb_report_begin(&current, scan_time(0));
+    for (uint8_t i = 0; i < PTP_FRAME_SLOTS; i++) {
+        if (!(frame->active & BIT(i))) {
+            continue;
+        }
+        uint8_t flags = PTP_TIP;
+        if (frame->confidence & BIT(i)) {
+            flags |= PTP_CONFIDENCE;
+        }
+        int err = ptp_usb_report_add(&current, i + 1, MIN(frame->slot[i].x, (uint16_t)X_MAX),
+                                     MIN(frame->slot[i].y, (uint16_t)Y_MAX), flags);
+        if (err) {
+            return err;
+        }
+    }
+
+    int err = send_report(epoch->generation, &current);
+    if (!err) {
+        last_live_report = current;
+        have_live = true;
+    }
+    return err;
+}
+
+static void drain_split_frames(struct probe_status *epoch) {
+    if (epoch->generation != drain_generation) {
+        drain_generation = epoch->generation;
+        have_live = false;
+        flush_frame_queue();
+    }
+    if (!enabled(epoch)) {
+        flush_frame_queue();
+        k_msleep(50);
+        return;
+    }
+
+    struct ptp_frame frame;
+    if (k_msgq_get(&ptp_frame_q, &frame, K_MSEC(10))) {
+        return;
+    }
+
+    for (;;) {
+        int err = send_split_frame(epoch, &frame);
+        if (err == -ENODEV) {
+            flush_frame_queue();
+            return;
+        }
+        if (err && err != -EAGAIN) {
+            LOG_WRN("Split frame send failed: %d", err);
+        }
+        if (k_msgq_get(&ptp_frame_q, &frame, K_NO_WAIT)) {
+            break;
+        }
+    }
+}
+
 static void run_probe(void *unused1, void *unused2, void *unused3) {
     ARG_UNUSED(unused1);
     ARG_UNUSED(unused2);
@@ -403,6 +513,14 @@ static void run_probe(void *unused1, void *unused2, void *unused3) {
                     current.capability_length, current.certification_length, current.mode_writes,
                     current.switch_writes, current.reports_completed, current.last_error);
             next_status_log = k_uptime_get() + 5000;
+        }
+        if (split_suppresses_synthetic(&current)) {
+            if (current.capabilities_read) {
+                drain_split_frames(&current);
+            } else {
+                k_msleep(50);
+            }
+            continue;
         }
         if (current.generation == completed_generation || !current.capabilities_read ||
             !enabled(&current)) {

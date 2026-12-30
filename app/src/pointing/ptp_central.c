@@ -15,6 +15,7 @@
 #include <zephyr/bluetooth/gatt.h>
 
 #include <zmk/ble.h>
+#include <zmk/ptp_usb_probe.h>
 #include <zmk/split/bluetooth/ptp.h>
 #include <zmk/split/bluetooth/ptp_central.h>
 
@@ -102,6 +103,9 @@ static void session_log_final(struct ptp_session *s) {
 }
 
 static void session_reset(struct ptp_session *s) {
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+    zmk_ptp_usb_probe_split_end();
+#endif
     memset(s, 0, sizeof(*s));
 }
 
@@ -177,6 +181,9 @@ static uint8_t ptp_snapshot_notify_cb(struct bt_conn *conn, struct bt_gatt_subsc
     s->last_rx_ms = now;
     s->last_capture = frame.capture;
     s->rx_frames++;
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+    zmk_ptp_usb_probe_submit_frame(&frame);
+#endif
 
     return BT_GATT_ITER_CONTINUE;
 }
@@ -196,6 +203,9 @@ static void ptp_start_done_cb(struct bt_conn *conn, uint8_t err,
     s->state = PTP_SESSION_ACTIVE;
     s->first_frame = true;
     s->last_seq = 0;
+#if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
+    zmk_ptp_usb_probe_split_begin();
+#endif
     LOG_INF("[PTP] session active token %u profile %u surface %ux%u", s->token, PTP_PROFILE_ID,
             PTP_X_MAX, PTP_Y_MAX);
 }
