@@ -1,0 +1,20 @@
+description: Right-half Precision Touchpad source for split transport
+compatible: "zmk,ptp-source"
+
+properties:
+  device:
+    type: phandle
+    required: true
+    description: Touchpad sensor supplying contact frames.
+  profile-id:
+    type: int
+    required: true
+    description: Mounted board profile identifier.
+  x-max:
+    type: int
+    required: true
+    description: Inclusive logical X maximum.
+  y-max:
+    type: int
+    required: true
+    description: Inclusive logical Y maximum.

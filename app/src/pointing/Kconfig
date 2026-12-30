@@ -55,6 +55,28 @@ config ZMK_INPUT_PROCESSOR_TEMP_LAYER_MAX_ACTION_EVENTS
 
 endif
 
+if ZMK_SPLIT_BLE && !ZMK_SPLIT_ROLE_CENTRAL
+
+choice ZMK_PTP_SOURCE_MODE
+    prompt "Precision Touchpad source"
+    default ZMK_PTP_SOURCE_DRIVER
+
+config ZMK_PTP_SOURCE_DRIVER
+    bool "Sensor driver bridge"
+    depends on DT_HAS_ZMK_PTP_SOURCE_ENABLED && INPUT_IQS5XX
+    help
+      Bridge IQS5xx contact frames into the split PTP snapshot path.
+
+config ZMK_PTP_SOURCE_SYNTHETIC
+    bool "Synthetic replay source"
+    depends on DT_HAS_ZMK_PTP_SOURCE_ENABLED
+    help
+      Generate synthetic contact frames for split transport bench tests.
+
+endchoice
+
+endif
+
 config ZMK_INPUT_PROCESSOR_TRANSFORM
     bool "Transform Input Processor"
     default y

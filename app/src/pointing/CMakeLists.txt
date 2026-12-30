@@ -10,3 +10,5 @@ target_sources_ifdef(CONFIG_ZMK_INPUT_PROCESSOR_BEHAVIORS app PRIVATE input_proc
 target_sources_ifdef(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING app PRIVATE resolution_multipliers.c)
 target_sources_ifdef(CONFIG_ZMK_INPUT_SPLIT app PRIVATE input_split.c)
 target_sources_ifdef(CONFIG_ZMK_PTP_USB_PROBE app PRIVATE ptp_usb_probe.c ptp_usb_report.c)
+target_sources_ifdef(CONFIG_ZMK_PTP_SOURCE_DRIVER app PRIVATE ptp_source.c ptp_frame.c)
+target_sources_ifdef(CONFIG_ZMK_PTP_SOURCE_SYNTHETIC app PRIVATE ptp_source.c ptp_frame.c)

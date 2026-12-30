@@ -6,6 +6,7 @@
 
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/types.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/init.h>
@@ -25,6 +26,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/split/transport/peripheral.h>
 #include <zmk/split/bluetooth/uuid.h>
 #include <zmk/split/bluetooth/service.h>
+#include <zmk/split/bluetooth/ptp.h>
 
 #include "peripheral.h"
 
@@ -178,6 +180,44 @@ ssize_t bt_gatt_attr_read_input_split_cpf(struct bt_conn *conn, const struct bt_
 
 #endif
 
+#if DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
+static zmk_split_bt_ptp_start_fn ptp_start_handler;
+static zmk_split_bt_ptp_stop_fn ptp_stop_handler;
+
+static void split_svc_ptp_snapshot_ccc(const struct bt_gatt_attr *attr, uint16_t value) {
+    if (!(value & BT_GATT_CCC_NOTIFY) && ptp_stop_handler) {
+        ptp_stop_handler();
+    }
+}
+
+static ssize_t split_svc_ptp_command(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                                     const void *buf, uint16_t len, uint16_t offset,
+                                     uint8_t flags) {
+    ARG_UNUSED(conn);
+    ARG_UNUSED(attr);
+    ARG_UNUSED(flags);
+
+    if (offset != 0 || len != ZMK_SPLIT_BT_PTP_COMMAND_LEN || !ptp_start_handler) {
+        return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
+    }
+
+    if (ptp_start_handler(buf, len)) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_PDU);
+    }
+
+    return len;
+}
+
+#define PTP_SOURCE_CHARS(node_id)                                                              \
+    BT_GATT_CHARACTERISTIC(BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_SNAPSHOT_UUID),            \
+                           BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_READ_ENCRYPT, NULL, NULL, NULL),   \
+        BT_GATT_CCC(split_svc_ptp_snapshot_ccc,                                                \
+                    BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),                    \
+        BT_GATT_CHARACTERISTIC(BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_COMMAND_UUID),         \
+                               BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE_ENCRYPT, NULL,            \
+                               split_svc_ptp_command, NULL),
+#endif // DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
+
 BT_GATT_SERVICE_DEFINE(
     split_svc, BT_GATT_PRIMARY_SERVICE(BT_UUID_DECLARE_128(ZMK_SPLIT_BT_SERVICE_UUID)),
     BT_GATT_CHARACTERISTIC(BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_POSITION_STATE_UUID),
@@ -201,6 +241,9 @@ BT_GATT_SERVICE_DEFINE(
                                BT_GATT_CHRC_WRITE_WITHOUT_RESP, BT_GATT_PERM_WRITE_ENCRYPT, NULL,
                                split_svc_update_indicators, NULL),
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
+#if DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
+    DT_FOREACH_STATUS_OKAY(zmk_ptp_source, PTP_SOURCE_CHARS)
+#endif
     BT_GATT_CHARACTERISTIC(BT_UUID_DECLARE_128(ZMK_SPLIT_BT_SELECT_PHYS_LAYOUT_UUID),
                            BT_GATT_CHRC_WRITE | BT_GATT_CHRC_READ,
                            BT_GATT_PERM_WRITE_ENCRYPT | BT_GATT_PERM_READ_ENCRYPT,
@@ -372,11 +415,86 @@ static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, i
 
 #endif /* IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT) */
 
+#if DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
+struct ptp_snapshot_item {
+    uint8_t data[ZMK_SPLIT_BT_PTP_FRAME_LEN];
+};
+
+K_MSGQ_DEFINE(ptp_msgq, sizeof(struct ptp_snapshot_item), ZMK_SPLIT_BT_PTP_QUEUE_DEPTH, 4);
+
+static int16_t ptp_snapshot_attr = -1;
+static uint32_t ptp_send_dropped;
+static uint32_t ptp_send_evicted;
+
+static void send_ptp_snapshot_callback(struct k_work *work) {
+    struct ptp_snapshot_item item;
+
+    ARG_UNUSED(work);
+
+    while (k_msgq_get(&ptp_msgq, &item, K_NO_WAIT) == 0) {
+        int err = bt_gatt_notify(NULL, &split_svc.attrs[ptp_snapshot_attr], item.data,
+                                 sizeof(item.data));
+        if (err) {
+            LOG_DBG("Error notifying PTP snapshot %d", err);
+        }
+    }
+}
+
+static K_WORK_DEFINE(service_ptp_notify_work, send_ptp_snapshot_callback);
+
+void zmk_split_bt_ptp_set_handlers(zmk_split_bt_ptp_start_fn start, zmk_split_bt_ptp_stop_fn stop) {
+    ptp_start_handler = start;
+    ptp_stop_handler = stop;
+}
+
+int zmk_split_bt_ptp_send(const uint8_t *frame, bool evict_on_full) {
+    struct ptp_snapshot_item item;
+
+    if (ptp_snapshot_attr < 0) {
+        return -ENODEV;
+    }
+
+    memcpy(item.data, frame, sizeof(item.data));
+
+    int err = k_msgq_put(&ptp_msgq, &item, K_NO_WAIT);
+    if (err && evict_on_full) {
+        struct ptp_snapshot_item discarded;
+        if (k_msgq_get(&ptp_msgq, &discarded, K_NO_WAIT) == 0) {
+            ptp_send_evicted++;
+            err = k_msgq_put(&ptp_msgq, &item, K_NO_WAIT);
+        }
+    }
+    if (err) {
+        ptp_send_dropped++;
+        return err;
+    }
+
+    return k_work_submit_to_queue(&service_work_q, &service_ptp_notify_work);
+}
+
+void zmk_split_bt_ptp_flush(void) {
+    struct ptp_snapshot_item item;
+
+    while (k_msgq_get(&ptp_msgq, &item, K_NO_WAIT) == 0) {
+    }
+}
+#endif // DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
+
 static int service_init(void) {
     static const struct k_work_queue_config queue_config = {
         .name = "Split Peripheral Notification Queue"};
     k_work_queue_start(&service_work_q, service_q_stack, K_THREAD_STACK_SIZEOF(service_q_stack),
                        CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_PRIORITY, &queue_config);
+
+#if DT_HAS_COMPAT_STATUS_OKAY(zmk_ptp_source)
+    for (uint16_t i = 0; i < split_svc.attr_count; i++) {
+        if (bt_uuid_cmp(split_svc.attrs[i].uuid,
+                        BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_PTP_SNAPSHOT_UUID)) == 0) {
+            ptp_snapshot_attr = i;
+            break;
+        }
+    }
+#endif
 
     return 0;
 }
