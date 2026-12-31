@@ -53,14 +53,24 @@ static uint8_t head, count;
 #define MAX_PENDING_NOTIFICATIONS (CONFIG_BT_CONN_TX_MAX > 2 ? 2 : 1)
 static uint32_t tx_epoch;
 static uint8_t in_flight;
+static uint32_t last_complete_ms;
+static bool have_completion;
 K_SEM_DEFINE(tx_wake, 0, 1);
 
-static void latch_fault(void) {
+/* Called under ptp_lock. Capture the pending queue before discarding it.
+ * The worker has already popped a failed send, so report its age separately. */
+static void latch_fault(const char *reason, int err, int32_t send_age_ms) {
     if (!faulted) {
+        uint32_t now = k_uptime_get_32();
+        int32_t oldest = count ? (int32_t)(now - queued_at[head]) : -1;
+        int32_t since_done = have_completion ? (int32_t)(now - last_complete_ms) : -1;
         faults++;
         faulted = true;
+        LOG_WRN("[PTP] TX fault %u reason=%s err=%d queued=%u oldest_ms=%d send_ms=%d "
+                "in_flight=%u last_done_ms=%d completed=%u high_water=%u",
+                faults, reason, err, count, oldest, send_age_ms, in_flight, since_done,
+                completed, high_water);
         count = 0;
-        LOG_WRN("[PTP] TX fault %u, completed %u high water %u", faults, completed, high_water);
     }
 }
 
@@ -78,13 +88,13 @@ static void ptp_submit(const struct ptp_frame *frame) {
     first_scan = false;
     for (int i = 0; i < PTP_FRAME_SLOTS; i++) {
         if (frame->slot[i].x > ptp_x_max || frame->slot[i].y > ptp_y_max) {
-            latch_fault();
+            latch_fault("coordinate", 0, -1);
             k_sem_give(&tx_wake);
             goto done;
         }
     }
     if (count == ARRAY_SIZE(pending)) {
-        latch_fault();
+        latch_fault("queue_full", 0, -1);
     } else {
         unsigned int tail = (head + count) % ARRAY_SIZE(pending);
         pending[tail] = *frame;
@@ -102,6 +112,8 @@ static void tx_complete(struct bt_conn *conn, void *user_data) {
     if (peer == conn && tx_epoch == POINTER_TO_UINT(user_data) && in_flight) {
         in_flight--;
         completed++;
+        last_complete_ms = k_uptime_get_32();
+        have_completion = true;
         if (count) {
             k_sem_give(&tx_wake);
         }
@@ -121,7 +133,7 @@ static void tx_worker(void *p1, void *p2, void *p3) {
         }
         uint32_t queued = queued_at[head];
         if (!faulted && k_uptime_get_32() - queued > PTP_QUEUE_LIMIT_MS) {
-            latch_fault();
+            latch_fault("queue_age", 0, -1);
         }
         if (!faulted && in_flight >= MAX_PENDING_NOTIFICATIONS) {
             uint32_t age = k_uptime_get_32() - queued;
@@ -152,9 +164,11 @@ static void tx_worker(void *p1, void *p2, void *p3) {
         k_spin_unlock(&ptp_lock, key);
 
         uint8_t wire[PTP_FRAME_BYTES];
+        const char *reason = "encode";
         int err = ptp_frame_encode(&frame, wire);
         if (!err && bt_conn_get_security(conn) >= BT_SECURITY_L2 &&
             bt_gatt_is_subscribed(conn, attr, BT_GATT_CCC_NOTIFY)) {
+            reason = "notify";
             struct bt_gatt_notify_params params = {
                 .attr = attr, .data = wire, .len = sizeof(wire),
                 .func = urgent ? NULL : tx_complete, .user_data = UINT_TO_POINTER(epoch),
@@ -173,13 +187,14 @@ static void tx_worker(void *p1, void *p2, void *p3) {
                 }
             } while (k_uptime_get_32() - queued < PTP_QUEUE_LIMIT_MS);
         } else if (!err) {
+            reason = "link_not_ready";
             err = -ENOTCONN;
         }
         bt_conn_unref(conn);
         key = k_spin_lock(&ptp_lock);
         if (epoch == tx_epoch && err && !urgent) {
             in_flight--;
-            latch_fault();
+            latch_fault(reason, err, (int32_t)(k_uptime_get_32() - queued));
         }
         k_spin_unlock(&ptp_lock, key);
         if (urgent) {
@@ -399,6 +414,7 @@ static int ptp_source_start(struct bt_conn *conn, const struct bt_gatt_attr *att
     snapshot_attr = attr;
     tx_epoch++;
     in_flight = 0;
+    have_completion = false;
     head = count = 0;
     faulted = false;
     first_scan = true;
@@ -431,7 +447,13 @@ static int ptp_source_start(struct bt_conn *conn, const struct bt_gatt_attr *att
     }
 #endif
 
-    LOG_INF("PTP session started, token %u", token);
+    struct bt_conn_info info;
+    if (!bt_conn_get_info(conn, &info)) {
+        LOG_INF("PTP session started, token %u split_interval_us=%u latency=%u", token,
+                (unsigned int)info.le.interval * 1250U, info.le.latency);
+    } else {
+        LOG_INF("PTP session started, token %u", token);
+    }
     return 0;
 }
 
