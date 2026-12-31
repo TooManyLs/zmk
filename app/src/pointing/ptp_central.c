@@ -16,6 +16,9 @@
 
 #include <zmk/ble.h>
 #include <zmk/ptp_usb_probe.h>
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+#include <zmk/ptp_ble.h>
+#endif
 #include <zmk/split/bluetooth/ptp.h>
 #include <zmk/split/bluetooth/ptp_central.h>
 
@@ -87,6 +90,9 @@ static K_TIMER_DEFINE(deadline, deadline_fn, NULL);
 static void cancel_output(void) {
 #if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
     zmk_ptp_usb_probe_split_end();
+#endif
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+    zmk_ptp_ble_cancel();
 #endif
 }
 
@@ -226,6 +232,13 @@ static uint8_t ptp_snapshot_notify_cb(struct bt_conn *conn, struct bt_gatt_subsc
     }
 #if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
     if (zmk_ptp_usb_probe_submit_frame(&frame)) {
+        s->overflows++;
+        restart_locked(s);
+        goto done;
+    }
+#endif
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+    if (zmk_ptp_ble_submit(&frame)) {
         s->overflows++;
         restart_locked(s);
     }

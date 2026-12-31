@@ -18,6 +18,13 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/endpoints_types.h>
 #include <zmk/hog.h>
 #include <zmk/hid.h>
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+#include <zmk/ptp_ble.h>
+#include "pointing/ptp_ble_descriptor.h"
+#define HOG_REPORT_MAP ptp_hog_map
+#else
+#define HOG_REPORT_MAP zmk_hid_report_desc
+#endif
 #if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
 #include <zmk/pointing/resolution_multipliers.h>
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
@@ -108,8 +115,8 @@ static ssize_t read_hids_report_ref(struct bt_conn *conn, const struct bt_gatt_a
 
 static ssize_t read_hids_report_map(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                     void *buf, uint16_t len, uint16_t offset) {
-    return bt_gatt_attr_read(conn, attr, buf, len, offset, zmk_hid_report_desc,
-                             sizeof(zmk_hid_report_desc));
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, HOG_REPORT_MAP,
+                             sizeof(HOG_REPORT_MAP));
 }
 
 static ssize_t read_hids_input_report(struct bt_conn *conn, const struct bt_gatt_attr *attr,
@@ -243,10 +250,35 @@ static ssize_t write_ctrl_point(struct bt_conn *conn, const struct bt_gatt_attr 
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
 
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+    if (len != 1 || *(const uint8_t *)buf > 1) {
+        return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+    }
+    zmk_ptp_ble_suspend(conn, *(const uint8_t *)buf == 0);
+#endif
     memcpy(value + offset, buf, len);
 
     return len;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+static const struct hids_report ptp_touch = {PTP_BLE_TOUCH, HIDS_INPUT};
+static const struct hids_report ptp_mode = {PTP_BLE_MODE, HIDS_FEATURE};
+static const struct hids_report ptp_switches = {PTP_BLE_SWITCHES, HIDS_FEATURE};
+static const struct hids_report ptp_caps = {PTP_BLE_CAPABILITIES, HIDS_FEATURE};
+static const struct hids_report ptp_cert = {PTP_BLE_CERTIFICATE, HIDS_FEATURE};
+
+#define PTP_REF(ref)                                                                              \
+    BT_GATT_DESCRIPTOR(BT_UUID_HIDS_REPORT_REF, BT_GATT_PERM_READ_ENCRYPT, read_hids_report_ref, \
+                       NULL, (void *)&(ref))
+#define PTP_FEATURE(ref)                                                                          \
+    BT_GATT_CHARACTERISTIC(BT_UUID_HIDS_REPORT, BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,          \
+                           BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,               \
+                           zmk_ptp_ble_read, zmk_ptp_ble_write, (void *)&(ref).id),               \
+    PTP_REF(ref)
+
+static struct _bt_gatt_ccc ptp_ccc = BT_GATT_CCC_INITIALIZER(NULL, zmk_ptp_ble_ccc, NULL);
+#endif
 
 /* HID Service Declaration */
 BT_GATT_SERVICE_DEFINE(
@@ -298,7 +330,19 @@ BT_GATT_SERVICE_DEFINE(
 #endif // IS_ENABLED(CONFIG_ZMK_HID_INDICATORS)
 
     BT_GATT_CHARACTERISTIC(BT_UUID_HIDS_CTRL_POINT, BT_GATT_CHRC_WRITE_WITHOUT_RESP,
-                           BT_GATT_PERM_WRITE, NULL, write_ctrl_point, &ctrl_point));
+                           BT_GATT_PERM_WRITE, NULL, write_ctrl_point, &ctrl_point),
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+    BT_GATT_CHARACTERISTIC(BT_UUID_HIDS_REPORT, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+                           BT_GATT_PERM_READ_ENCRYPT, zmk_ptp_ble_read, NULL,
+                           (void *)&ptp_touch.id),
+    BT_GATT_CCC_MANAGED(&ptp_ccc, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+    PTP_REF(ptp_touch),
+    PTP_FEATURE(ptp_mode),
+    PTP_FEATURE(ptp_switches),
+    PTP_FEATURE(ptp_caps),
+    PTP_FEATURE(ptp_cert),
+#endif
+);
 
 K_THREAD_STACK_DEFINE(hog_q_stack, CONFIG_ZMK_BLE_THREAD_STACK_SIZE);
 
@@ -463,6 +507,15 @@ int zmk_hog_send_mouse_report(struct zmk_hid_mouse_report_body *report) {
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
 
 static int zmk_hog_init(void) {
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+    for (size_t i = 0; i < hog_svc.attr_count; i++) {
+        const struct bt_gatt_attr *attr = &hog_svc.attrs[i];
+        if (attr->read == zmk_ptp_ble_read && attr->user_data == &ptp_touch.id) {
+            zmk_ptp_ble_init(attr);
+            break;
+        }
+    }
+#endif
     static const struct k_work_queue_config queue_config = {.name = "HID Over GATT Send Work"};
     k_work_queue_start(&hog_work_q, hog_q_stack, K_THREAD_STACK_SIZEOF(hog_q_stack),
                        CONFIG_ZMK_BLE_THREAD_PRIORITY, &queue_config);

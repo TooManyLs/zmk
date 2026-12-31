@@ -18,6 +18,9 @@
 #include <zmk/ptp_usb_probe.h>
 #endif
 #include <zmk/hog.h>
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+#include <zmk/ptp_ble.h>
+#endif
 #include <zmk/endpoints.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/ble_active_profile_changed.h>
@@ -492,6 +495,11 @@ static void update_current_endpoint(void) {
 #if IS_ENABLED(CONFIG_ZMK_PTP_USB_PROBE)
         if (current_instance.transport == ZMK_TRANSPORT_USB) {
             zmk_ptp_usb_probe_route_changed();
+        }
+#endif
+#if IS_ENABLED(CONFIG_ZMK_PTP_BLE)
+        if (current_instance.transport == ZMK_TRANSPORT_BLE) {
+            zmk_ptp_ble_route_changed();
         }
 #endif
         current_instance = new_instance;

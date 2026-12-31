@@ -40,6 +40,14 @@ config ZMK_PTP_CENTRAL
       Run the MTU, subscribe and START session for the peripheral PTP
       snapshot characteristic and expose decoded frames locally.
 
+config ZMK_PTP_BLE
+    bool "Experimental Bluetooth Precision Touchpad output"
+    depends on ZMK_PTP_CENTRAL && ZMK_BLE && BT_SMP && DT_HAS_ZMK_PTP_USB_PROBE_ENABLED
+    help
+      Append touchpad reports to the dongle's HID over GATT service.
+      Use the shared touchpad geometry and the selected encrypted BLE profile.
+      Changing the report map can require host rediscovery.
+
 config ZMK_POINTING_SMOOTH_SCROLLING
     bool "Smooth Scrolling"
     help
